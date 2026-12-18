@@ -19,7 +19,7 @@ from dotenv import load_dotenv
 
 import httpx
 
-from database import init_db, get_db, row_to_dict, in_marks, DB_PATH
+from database import init_db, get_db, backup_db, row_to_dict, in_marks, DB_PATH
 from csv_parser import parse_broker_csv, detect_broker, FUTURES_MULTIPLIERS
 from trade_store import (IMPORT_LOCK, free_name, insert_trade, rebuilt_names,
                          replace_regrouped_trades as _replace_regrouped_trades)
@@ -327,13 +327,7 @@ def delete_account(account_id: int, conn: sqlite3.Connection = Depends(get_conne
         if conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] <= 1:
             raise ValueError("This is the only account. Create another one before deleting it.")
 
-        db = Path(DB_PATH)
-        backup = db.with_name(f"{db.stem}.backup-{datetime.now():%Y%m%d-%H%M%S}-predelete-account{account_id}.db")
-        dst = sqlite3.connect(backup)
-        try:
-            conn.backup(dst)
-        finally:
-            dst.close()
+        backup = backup_db(conn, f"predelete-account{account_id}")
 
         try:
             trades = conn.execute("DELETE FROM trades WHERE account_id=?", (account_id,)).rowcount
@@ -358,7 +352,7 @@ def delete_account(account_id: int, conn: sqlite3.Connection = Depends(get_conne
             conn.rollback()
             raise
     return {"ok": True, "trades": trades, "trade_notes": notes, "diary_entries": diary,
-            "backup": backup.name}
+            "backup": backup}
 
 
 @app.post("/api/accounts", status_code=201)
@@ -568,30 +562,35 @@ async def import_csv(
 
 
 def _import_parsed(conn, content, broker, account_id, account, zone, timezone, source_account, warnings):
-    trades, skipped = parse_broker_csv(content, broker, account_id, conn, timezone=zone,
-                                       source_account=source_account.strip() or None,
-                                       warnings=warnings,
-                                       import_tz=get_app_settings(conn)["import_timezone"])
-
-    # Only exports read with the zone save it: a Thinkorswim or IBKR file ignores it.
-    fmt = (broker or 'auto').strip().lower()
-    if fmt == 'auto':
-        fmt = detect_broker(content)
-    save_zone = fmt in SPEC_BY_KEY and timezone.strip() and zone != account['import_timezone']
-    if save_zone and account['import_timezone']:
-        warnings.append(f"The file timezone for this account changed from {account['import_timezone']} to "
-                        f"{zone}. Fills imported earlier with the old zone are not matched as duplicates.")
-    # Thinkorswim reads its own timezone from Settings > General; say so when the Import page
-    # zone picked for this file was a different one, instead of ignoring it silently.
-    tos_zone = get_app_settings(conn)["import_timezone"]
-    if fmt == 'thinkorswim' and timezone.strip() and zone != tos_zone:
-        warnings.append(f"Thinkorswim times were read as {tos_zone}, the timezone in Settings > General. "
-                        f"The {zone} picked on the Import page applies only to the beta broker exports.")
-
-    imported = 0
-    errors = []
-
     try:
+        # commit=False keeps any in-place vertical-spread UPDATE inside this transaction so
+        # backup_db captures the pre-import state and any later failure rolls it back too.
+        trades, skipped = parse_broker_csv(content, broker, account_id, conn, timezone=zone,
+                                           source_account=source_account.strip() or None,
+                                           warnings=warnings,
+                                           import_tz=get_app_settings(conn)["import_timezone"],
+                                           commit=False)
+
+        # Only exports read with the zone save it: a Thinkorswim or IBKR file ignores it.
+        fmt = (broker or 'auto').strip().lower()
+        if fmt == 'auto':
+            fmt = detect_broker(content)
+        save_zone = fmt in SPEC_BY_KEY and timezone.strip() and zone != account['import_timezone']
+        if save_zone and account['import_timezone']:
+            warnings.append(f"The file timezone for this account changed from {account['import_timezone']} to "
+                            f"{zone}. Fills imported earlier with the old zone are not matched as duplicates.")
+        # Thinkorswim reads its own timezone from Settings > General; say so when the Import page
+        # zone picked for this file was a different one, instead of ignoring it silently.
+        tos_zone = get_app_settings(conn)["import_timezone"]
+        if fmt == 'thinkorswim' and timezone.strip() and zone != tos_zone:
+            warnings.append(f"Thinkorswim times were read as {tos_zone}, the timezone in Settings > General. "
+                            f"The {zone} picked on the Import page applies only to the beta broker exports.")
+
+        imported = 0
+        errors = []
+
+        if trades or conn.in_transaction:
+            backup_db(conn, "preimport")
         _replace_regrouped_trades(conn, account_id, trades)
         taken: set = set()
         rebuilt = rebuilt_names(trades)
@@ -957,6 +956,7 @@ def delete_trade(trade_id: int, conn: sqlite3.Connection = Depends(get_connectio
 
         trade = row_to_dict(row)
         key = (trade['trade_group'], trade['account_id'])
+        backup_db(conn, "predelete-trade")
 
         edge_sync.forget_trade(conn, trade['account_id'], trade['trade_group'])
         conn.execute("DELETE FROM trade_tags WHERE trade_group=? AND account_id=?", key)

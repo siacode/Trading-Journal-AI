@@ -44,7 +44,7 @@ from pydantic import BaseModel, Field, field_validator
 import schwab_adapter as sa
 import update_check
 from csv_parser import _contract_id, _is_vertical_group, _vertical_second_strike, build_trades_from_executions
-from database import DB_PATH, get_db, row_to_dict
+from database import DB_PATH, backup_db, get_db, row_to_dict
 from library import TAG_TYPES
 from trade_store import IMPORT_LOCK, free_name, insert_trade, rebuilt_names, replace_regrouped_trades
 
@@ -1080,22 +1080,7 @@ def _request_digest(req: SyncRequest) -> str:
 
 
 def _backup(conn) -> str:
-    db = Path(DB_PATH)
-    folder = db.resolve().parent / "sync-backups"
-    folder.mkdir(exist_ok=True)
-    dst_path = folder / f"{db.stem}.presync-{datetime.now():%Y%m%d-%H%M%S-%f}.db"
-    dst = sqlite3.connect(dst_path)
-    try:
-        conn.backup(dst)
-    finally:
-        dst.close()
-    old = sorted(folder.glob(f"{db.stem}.presync-*.db"))
-    for p in old[:-BACKUPS_KEPT]:
-        try:
-            p.unlink()
-        except OSError:
-            pass
-    return dst_path.name
+    return backup_db(conn, "presync", folder="sync-backups", keep=BACKUPS_KEPT) or ""
 
 
 def _connection():

@@ -1,5 +1,7 @@
 import sqlite3
 import os
+from datetime import datetime
+from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -7,6 +9,7 @@ load_dotenv()
 DB_PATH = os.getenv("DATABASE_PATH", "trading_journal.db")
 SQLITE_TIMEOUT_SECONDS = 30.0
 SQLITE_BUSY_TIMEOUT_MS = 30000
+BACKUPS_KEPT = 10
 
 
 def get_db() -> sqlite3.Connection:
@@ -15,6 +18,52 @@ def get_db() -> sqlite3.Connection:
     conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
+
+
+def backup_db(
+    conn: sqlite3.Connection,
+    tag: str,
+    folder: str = "backups",
+    keep: int = BACKUPS_KEPT,
+) -> str | None:
+    """Write a consistent SQLite snapshot to <db_dir>/<folder> and keep the latest `keep` per tag.
+
+    Reads from a short-lived separate connection so an open write transaction on `conn`
+    never deadlocks sqlite3.Connection.backup() and the snapshot captures the committed
+    pre-transaction state.
+    """
+    row = conn.execute("PRAGMA database_list").fetchone()
+    file_path = row[2] if row and len(row) > 2 else ""
+    if not file_path:
+        return None
+    db = Path(file_path).resolve()
+    out_dir = db.parent / folder
+    out_dir.mkdir(exist_ok=True)
+    dst_path = out_dir / f"{db.stem}.{tag}-{datetime.now():%Y%m%d-%H%M%S-%f}.db"
+    src = sqlite3.connect(file_path, timeout=SQLITE_TIMEOUT_SECONDS)
+    dst = None
+    try:
+        src.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+        dst = sqlite3.connect(dst_path)
+        src.backup(dst)
+    except Exception:
+        if dst is not None:
+            dst.close()
+            dst = None
+        dst_path.unlink(missing_ok=True)
+        raise
+    finally:
+        if dst is not None:
+            dst.close()
+        src.close()
+    if keep > 0:
+        old = sorted(out_dir.glob(f"{db.stem}.{tag}-*.db"))
+        for p in old[:-keep]:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    return dst_path.name
 
 
 def init_db():

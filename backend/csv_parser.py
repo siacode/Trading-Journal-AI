@@ -1121,7 +1121,8 @@ def _exec_contract(ex: dict) -> str:
                         ex.get('option_type'), ex.get('option_strike2'))
 
 
-def parse_thinkorswim_csv(content: str, account_id: int, conn=None, import_tz: str = IMPORT_LOCAL_TZ) -> tuple[list[dict], int]:
+def parse_thinkorswim_csv(content: str, account_id: int, conn=None, import_tz: str = IMPORT_LOCAL_TZ, *,
+                          commit: bool = True) -> tuple[list[dict], int]:
     """
     Full CSV parse pipeline.
     Returns (list of trade dicts ready for DB insert, skipped_count).
@@ -1171,7 +1172,7 @@ def parse_thinkorswim_csv(content: str, account_id: int, conn=None, import_tz: s
                 continue  # CB partial fills already cover this aggregated TH fill
             all_executions.append(ex)
 
-    return build_trades_from_executions(all_executions, account_id, conn)
+    return build_trades_from_executions(all_executions, account_id, conn, commit=commit)
 
 
 def build_trades_from_executions(all_executions: list[dict], account_id: int, conn=None, *,
@@ -1522,7 +1523,8 @@ def parse_ibkr_trades_section(records: list[dict[str, str]]) -> list[dict]:
     return executions
 
 
-def parse_ibkr_csv(content: str, account_id: int, conn=None, import_tz: str = IMPORT_LOCAL_TZ) -> tuple[list[dict], int]:
+def parse_ibkr_csv(content: str, account_id: int, conn=None, import_tz: str = IMPORT_LOCAL_TZ, *,
+                   commit: bool = True) -> tuple[list[dict], int]:
     """
     IBKR Activity Statement CSV parse pipeline (Client Portal -> Performance &
     Reports -> Statements -> Activity -> CSV). Same output contract as
@@ -1542,7 +1544,7 @@ def parse_ibkr_csv(content: str, account_id: int, conn=None, import_tz: str = IM
         )
 
     executions = parse_ibkr_trades_section(trade_records)
-    return build_trades_from_executions(executions, account_id, conn)
+    return build_trades_from_executions(executions, account_id, conn, commit=commit)
 
 
 # ── Generic CSV (any broker, one row per execution) ───────────────────────────
@@ -1783,11 +1785,12 @@ def parse_generic_rows(content):
     return executions
 
 
-def parse_generic_csv(content, account_id, conn=None, import_tz: str = IMPORT_LOCAL_TZ):
+def parse_generic_csv(content, account_id, conn=None, import_tz: str = IMPORT_LOCAL_TZ, *,
+                      commit: bool = True):
     """Generic template pipeline. Same output contract as the broker parsers.
     import_tz is accepted for a uniform call signature but unused — this
     template is filled in by hand, so there's no local-clock export to convert."""
-    return build_trades_from_executions(parse_generic_rows(content), account_id, conn)
+    return build_trades_from_executions(parse_generic_rows(content), account_id, conn, commit=commit)
 
 
 # ── Broker dispatch ────────────────────────────────────────────────────────────
@@ -1862,7 +1865,8 @@ def _position_sizes_before(conn, account_id: int):
 def parse_broker_csv(content: str, broker: str, account_id: int, conn=None, *,
                      timezone: str | None = None, source_account: str | None = None,
                      warnings: list | None = None,
-                     import_tz: str = IMPORT_LOCAL_TZ) -> tuple[list[dict], int]:
+                     import_tz: str = IMPORT_LOCAL_TZ,
+                     commit: bool = True) -> tuple[list[dict], int]:
     """
     Route a CSV to the right broker parser. broker is a BROKER_PARSERS key, a
     broker_formats key, or 'auto'. An explicit broker that clearly does not match
@@ -1905,7 +1909,7 @@ def parse_broker_csv(content: str, broker: str, account_id: int, conn=None, *,
         executions = broker_formats.parse_rows(
             content, key, timezone or broker_formats.DEFAULT_TIMEZONE, source_account, warnings,
             open_positions=_position_sizes_before(conn, account_id) if conn else None)
-        return build_trades_from_executions(executions, account_id, conn)
+        return build_trades_from_executions(executions, account_id, conn, commit=commit)
 
     if detected and detected != key:
         raise ValueError(
@@ -1913,4 +1917,4 @@ def parse_broker_csv(content: str, broker: str, account_id: int, conn=None, *,
             f"{BROKER_LABELS[key]} is selected. Change the broker dropdown and try again."
         )
 
-    return BROKER_PARSERS[key](content, account_id, conn, import_tz)
+    return BROKER_PARSERS[key](content, account_id, conn, import_tz, commit=commit)
