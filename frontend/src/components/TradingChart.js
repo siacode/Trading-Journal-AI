@@ -73,6 +73,59 @@ const avgPrice = (fills) => {
   return fills.reduce((s, f) => s + (f.qty || 0) * (f.price || 0), 0) / qty;
 };
 
+const fmtMarkerQty = (qty) => Number(qty.toFixed(6));
+const fmtMarkerPrice = (price) => (Math.abs(price) < 1 ? Number(price.toFixed(4)) : price.toFixed(2));
+
+// Roll up partial fills landing on the same (candle, side) into one marker with summed
+// quantity and volume-weighted average price so sweep orders don't stack unreadable arrows.
+export function buildFillMarkers(executions, { bucketMin, isWide, findWideBarTs, firstTs, lastTs, colors }) {
+  const groups = new Map();
+  for (const f of executions || []) {
+    if (!f || !f.time || !f.date) continue;
+    const ts = isWide ? findWideBarTs(f.date) : execToTs(f.date, f.time, bucketMin);
+    if (!Number.isFinite(ts)) continue;
+    if (!isWide && (ts < firstTs || ts > lastTs)) continue;
+    const isBuy = f.action === 'BOT';
+    const key = `${ts}:${isBuy ? 'B' : 'S'}`;
+    let g = groups.get(key);
+    if (!g) {
+      g = { isBuy, time: ts, count: 0, qty: 0, pricedQty: 0, weightedPrice: 0, priceSum: 0, priceCount: 0, singlePrice: f.price };
+      groups.set(key, g);
+    }
+    const qty = Number(f.qty) || 0;
+    const price = Number(f.price);
+    const hasPrice = f.price != null && String(f.price).trim() !== '' && Number.isFinite(price);
+    g.count += 1;
+    g.qty += qty;
+    if (hasPrice) {
+      g.pricedQty += qty;
+      g.weightedPrice += qty * price;
+      g.priceSum += price;
+      g.priceCount += 1;
+    }
+  }
+
+  return [...groups.values()]
+    .map(g => {
+      let priceLabel = null;
+      if (g.count === 1 && g.priceCount === 1) {
+        priceLabel = g.singlePrice;
+      } else if (g.priceCount > 0) {
+        const avg = g.pricedQty > 0 ? g.weightedPrice / g.pricedQty : g.priceSum / g.priceCount;
+        priceLabel = Number.isFinite(avg) ? fmtMarkerPrice(avg) : null;
+      }
+      return {
+        isBuy: g.isBuy,
+        time: g.time,
+        position: g.isBuy ? 'belowBar' : 'aboveBar',
+        color: g.isBuy ? colors.up : colors.down,
+        shape: g.isBuy ? 'arrowUp' : 'arrowDown',
+        text: priceLabel != null ? `${fmtMarkerQty(g.qty)}@${priceLabel}` : `${fmtMarkerQty(g.qty)}`,
+      };
+    })
+    .sort((a, b) => (a.time - b.time) || (a.isBuy ? -1 : 1));
+}
+
 const TIMEFRAMES = [
   { id: '1Min', label: '1m' },
   { id: '3Min', label: '3m' },
@@ -410,25 +463,9 @@ export default function TradingChart({
       // chart of the exit day) would show on the wrong day. Leave those out.
       const firstTs = candleData[0].time;
       const lastTs = candleData[candleData.length - 1].time;
-      const markers = executions
-        .filter(f => f.time && f.date)
-        .map(f => {
-          const ts = isWide ? findWideBarTs(f.date) : execToTs(f.date, f.time, bucketMin);
-          if (ts == null) return null;
-          if (!isWide && (ts < firstTs || ts > lastTs)) return null;
-          const isBuy = f.action === 'BOT';
-          return {
-            isBuy,
-            time: ts,
-            position: isBuy ? 'belowBar' : 'aboveBar',
-            color: isBuy ? T.up : T.down,
-            shape: isBuy ? 'arrowUp' : 'arrowDown',
-            text: `${f.qty}@${f.price}`,
-          };
-        })
-        .filter(Boolean)
-        .sort((a, b) => a.time - b.time);
-      layersRef.current.markers = markers;
+      layersRef.current.markers = buildFillMarkers(executions, {
+        bucketMin, isWide, findWideBarTs, firstTs, lastTs, colors: T,
+      });
     }
 
     // ── Edge Trader: stop and target over time, and notes ───────────────
