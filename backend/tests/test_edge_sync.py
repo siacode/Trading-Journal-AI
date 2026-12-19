@@ -708,7 +708,10 @@ def test_chart_window_uses_the_real_eastern_offset(monkeypatch):
     async def fake_fetch(client, url, params, headers, max_bars=5000):
         seen.append(params)
         return []
+    monkeypatch.delenv("MARKET_DATA_PROVIDER", raising=False)
+    monkeypatch.delenv("ALPACA_ENV_FILE", raising=False)
     monkeypatch.setattr(main, "ALPACA_KEY", "test-key")
+    monkeypatch.setattr(main, "ALPACA_SECRET", "test-secret")
     monkeypatch.setattr(main, "_fetch_alpaca_bars", fake_fetch)
     asyncio.run(main.get_chart("AAPL", "2026-11-06", timeframe="5Min", days_back=1))
     asyncio.run(main.get_chart("AAPL", "2026-10-27", timeframe="5Min", days_back=1))

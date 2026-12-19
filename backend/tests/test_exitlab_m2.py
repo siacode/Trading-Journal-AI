@@ -13,6 +13,7 @@ from exitlab.simple import simple_replay
 def test_explicit_credential_file_aliases_override_stale_environment(tmp_path, monkeypatch, names):
     path = tmp_path / "fixture.env"
     path.write_text(f"{names[0]}=synthetic-key\n{names[1]}=synthetic-secret\n")
+    monkeypatch.delenv("MARKET_DATA_PROVIDER", raising=False)
     monkeypatch.setenv("ALPACA_ENV_FILE", str(path))
     monkeypatch.setenv("APCA_API_KEY_ID", "stale-fixture-key")
     monkeypatch.setenv("APCA_API_SECRET_KEY", "stale-fixture-secret")

@@ -39,6 +39,7 @@ from ai_analysis import (
 import leaks
 from daily_summary import build_daily_context, generate_daily_summary
 from library import router as library_router, init_library_tables, apply_aliases, library_names
+import market_data
 from exitlab.api import router as exitlab_router
 import edge_sync
 import update_check
@@ -1587,38 +1588,8 @@ FUTURES_CHART_MAP = {
 }
 
 
-ALLOWED_CHART_TIMEFRAMES = {
-    "1Min", "3Min", "5Min", "10Min", "15Min", "30Min", "1Hour", "1Day", "1Week",
-}
-# Daily/Weekly are a wide-context view around the trade, not the single RTH session
-# the intraday timeframes use, so they get their own start/end/limit below.
-_WIDE_RANGE_TIMEFRAMES = {"1Day", "1Week"}
-
-
-async def _fetch_alpaca_bars(client, url, base_params, headers, max_bars=5000):
-    """Follow Alpaca's next_page_token until exhausted or max_bars is hit.
-
-    A single page caps at 1000 bars — a multi-day intraday request (the chart's
-    zoom-out lazy-load) can easily exceed that, and Alpaca returns bars oldest
-    first, so an unpaginated request would silently drop the most recent bars.
-    """
-    bars = []
-    page_token = None
-    while True:
-        params = dict(base_params)
-        if page_token:
-            params["page_token"] = page_token
-        resp = await client.get(url, params=params, headers=headers)
-        resp.raise_for_status()
-        data = resp.json()
-        bars.extend(data.get("bars", []))
-        page_token = data.get("next_page_token")
-        if not page_token or len(bars) >= max_bars:
-            break
-    return bars
-
-
-_CHART_ET = ZoneInfo("America/New_York")
+ALLOWED_CHART_TIMEFRAMES = market_data.ALLOWED_CHART_TIMEFRAMES
+_fetch_alpaca_bars = market_data.AlpacaProvider.fetch_chart_raw
 
 
 @app.get("/api/chart/{ticker}/{date}")
@@ -1627,100 +1598,37 @@ async def get_chart(
     timeframe: str = Query("5Min"),
     days_back: int = Query(1, ge=1),
 ):
-    if not ALPACA_KEY or ALPACA_KEY == "your_alpaca_api_key_here":
+    try:
+        provider = market_data.resolve_provider(
+            alpaca_key=ALPACA_KEY,
+            alpaca_secret=ALPACA_SECRET,
+            alpaca_feed=ALPACA_DATA_FEED,
+        )
+    except ValueError as e:
+        return {"ticker": ticker, "date": date, "bars": [], "warning": str(e)}
+    if not provider:
         return {
             "ticker": ticker, "date": date, "bars": [],
-            "warning": "Add APCA_API_KEY_ID and APCA_API_SECRET_KEY to backend/.env to enable price charts."
+            "warning": "Add POLYGON_API_KEY (or APCA_API_KEY_ID and APCA_API_SECRET_KEY) to backend/.env to enable price charts."
         }
 
-    # Normalize ticker
-    if ticker.upper().startswith('/'):
-        # Map futures to proxy ETF for charting
-        alpaca_ticker = FUTURES_CHART_MAP.get(ticker.upper(), 'SPY')
-    else:
-        alpaca_ticker = ticker.upper()
-
-    tf = timeframe if timeframe in ALLOWED_CHART_TIMEFRAMES else "5Min"
-
-    # Same knob as the intraday branch below (days_back widens the window when
-    # the chart is zoomed out past what's loaded) — daily/weekly just start
-    # from a much bigger default and cap much further out, since a decade of
-    # daily bars is still only ~2500 rows.
-    _WIDE_DAYS_BACK_CAP = {"1Day": 3650, "1Week": 5475}
-    days_back = min(days_back, _WIDE_DAYS_BACK_CAP.get(tf, days_back)) if tf in _WIDE_RANGE_TIMEFRAMES else min(days_back, 90)
-
-    url = f"https://data.alpaca.markets/v2/stocks/{alpaca_ticker}/bars"
-    if tf in _WIDE_RANGE_TIMEFRAMES:
-        trade_day = datetime.strptime(date, "%Y-%m-%d").date()
-        start = trade_day - timedelta(days=days_back - 1)
-        end = min(trade_day + timedelta(days=10), datetime.utcnow().date())
-        params = {
-            "timeframe": tf,
-            "start": start.isoformat(),
-            "end": end.isoformat(),
-            "limit": 1000,
-            "feed": ALPACA_DATA_FEED,
-            "adjustment": "raw",
-        }
-    else:
-        # days_back widens the window backward (calendar days, weekends just come
-        # back empty) so zooming out on the chart can load real prior sessions
-        # instead of running off the edge of a single day's data.
-        trade_day = datetime.strptime(date, "%Y-%m-%d").date()
-        start_day = trade_day - timedelta(days=days_back - 1)
-        params = {
-            "timeframe": tf,
-            # US Eastern with the real offset of each day (EDT -04:00, EST -05:00).
-            "start": datetime(start_day.year, start_day.month, start_day.day, 9, 30, tzinfo=_CHART_ET).isoformat(),
-            "end": datetime(trade_day.year, trade_day.month, trade_day.day, 16, 0, tzinfo=_CHART_ET).isoformat(),
-            "limit": 1000,
-            "feed": ALPACA_DATA_FEED,
-            "adjustment": "raw",
-        }
-    headers = {
-        "APCA-API-KEY-ID": ALPACA_KEY,
-        "APCA-API-SECRET-KEY": ALPACA_SECRET,
-    }
+    # Normalize futures tickers to proxy ETFs for charting
+    chart_ticker = FUTURES_CHART_MAP.get(ticker.upper(), 'SPY') if ticker.upper().startswith('/') else ticker.upper()
+    custom_fetch = (
+        _fetch_alpaca_bars
+        if provider.name == "alpaca" and _fetch_alpaca_bars is not market_data.AlpacaProvider.fetch_chart_raw
+        else None
+    )
 
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            try:
-                raw_bars = await _fetch_alpaca_bars(client, url, params, headers)
-            except httpx.HTTPStatusError as e:
-                # A 403 on a non-iex feed means the key's tier doesn't carry that
-                # feed's subscription. Retry once on iex, which every Alpaca
-                # account (free included) can read, instead of failing the chart.
-                if e.response.status_code == 403 and params["feed"] != "iex":
-                    fallback_params = dict(params, feed="iex")
-                    raw_bars = await _fetch_alpaca_bars(client, url, fallback_params, headers)
-                else:
-                    raise
-
-        bars = []
-        for bar in raw_bars:
-            bars.append({
-                "t": bar.get("t", ""),
-                "o": bar.get("o", 0),
-                "h": bar.get("h", 0),
-                "l": bar.get("l", 0),
-                "c": bar.get("c", 0),
-                "v": bar.get("v", 0),
-                "vw": bar.get("vw"),
-            })
-
-        return {"ticker": alpaca_ticker, "original_ticker": ticker, "date": date, "bars": bars}
-
+        bars = await market_data.fetch_chart_bars_async(
+            provider, chart_ticker, date, timeframe, days_back, fetch_fn=custom_fetch,
+        )
+        return {"ticker": chart_ticker, "original_ticker": ticker, "date": date, "bars": bars}
     except httpx.HTTPStatusError as e:
-        detail = "subscription required for this feed" if e.response.status_code == 403 else str(e.response.status_code)
-        return {
-            "ticker": ticker, "date": date, "bars": [],
-            "warning": f"Alpaca API error: {detail}"
-        }
+        return {"ticker": ticker, "date": date, "bars": [], "warning": provider.format_http_error(e.response.status_code)}
     except Exception as e:
-        return {
-            "ticker": ticker, "date": date, "bars": [],
-            "warning": f"Chart unavailable: {str(e)}"
-        }
+        return {"ticker": ticker, "date": date, "bars": [], "warning": f"Chart unavailable: {str(e)}"}
 
 
 # ── Calendar ───────────────────────────────────────────────────────────────────
